@@ -25,6 +25,17 @@ pub fn build(b: *std.Build) void {
 
     const module_tests = b.addTest(.{ .root_module = mod });
     test_step.dependOn(&b.addRunArtifact(module_tests).step);
+
+    const benchmark = b.addExecutable(.{
+        .name = "synth-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/synth.zig"),
+            .imports = &.{.{ .name = "lenore-audio", .module = mod }},
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.step("synth-bench", "Measure 32 active synth voices").dependOn(&b.addRunArtifact(benchmark).step);
 }
 
 fn zigFilesIn(b: *std.Build, dir_path: []const u8) [][]const u8 {
