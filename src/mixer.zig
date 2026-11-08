@@ -11,6 +11,11 @@ pub const VoiceId = u32;
 // Main owns every plane and the plane slice. Keep both immutable until the
 // matching clip_released is polled, or until the renderer has been shut down.
 pub const Clip = struct { planes: []const []const f32, frames: u32, sample_rate: u32 };
+pub const Sample = struct {
+    clip: ClipId,
+    root_frequency: f64,
+    loop: ?struct { start: u32, end: u32, mode: enum { always, held } = .always } = null,
+};
 pub const PlayOptions = struct { gain: f32 = 1, pan: f32 = 0, loop: bool = false, start_frame: u32 = 0, start_at: ?u64 = null };
 pub const Config = struct {
     sample_rate: u32 = 48000,
@@ -25,6 +30,7 @@ pub const Error = error{
     OutOfMemory,
     InvalidConfig,
     InvalidClip,
+    InvalidSample,
     UnknownClip,
     ClipCapacity,
     SampleRateMismatch,
@@ -70,17 +76,23 @@ const NoteVoice = struct {
     pitch_offset: f64,
     pitch_multiplier: f64,
 };
+const SampleVoice = struct { note: NoteVoice, source: Sample, position: f64 = 0 };
 const Command = union(enum) {
     publish: ClipId,
     release: ClipId,
     play: Voice,
     stop: VoiceId,
     note: NoteVoice,
+    sample: SampleVoice,
+    deferred_note: NoteVoice,
+    deferred_sample: SampleVoice,
+    commit_notes: struct { at: u64, cancel: bool },
     note_off: struct { id: VoiceId, at: ?u64 },
     stop_all,
     gain: struct { id: VoiceId, values: Gains },
     master: f32,
 };
+const Deferred = struct { id: VoiceId, release_at: ?u64 };
 const ClipState = struct { generation: u64 = 0, state: enum { free, live, releasing } = .free };
 
 fn same(a: ClipId, b: ClipId) bool {
@@ -120,9 +132,11 @@ pub fn Mixer(comptime queues: Queues) type {
             reservations: []?VoiceId,
             voices: std.MultiArrayList(Voice),
             notes: std.MultiArrayList(NoteVoice),
+            samples: std.MultiArrayList(SampleVoice),
             rendered_frames: std.atomic.Value(u64) = .init(0),
             late: std.atomic.Value(u64) = .init(0),
             pending: []Event,
+            batch_ids: []Deferred,
 
             pub fn init(allocator: std.mem.Allocator, config: Config) Error!@This() {
                 if (config.sample_rate == 0 or config.output_channels == 0 or
@@ -142,13 +156,19 @@ pub fn Mixer(comptime queues: Queues) type {
                 errdefer voices.deinit(allocator);
                 var notes = try std.MultiArrayList(NoteVoice).initCapacity(allocator, config.voice_capacity);
                 errdefer notes.deinit(allocator);
+                var samples = try std.MultiArrayList(SampleVoice).initCapacity(allocator, config.voice_capacity);
+                errdefer samples.deinit(allocator);
+                const batch_ids = try allocator.alloc(Deferred, config.voice_capacity);
+                errdefer allocator.free(batch_ids);
                 const pending = try allocator.alloc(Event, pending_count);
-                return .{ .allocator = allocator, .config = config, .clips = clips, .clip_states = states, .reservations = reservations, .voices = voices, .notes = notes, .pending = pending };
+                return .{ .allocator = allocator, .config = config, .clips = clips, .clip_states = states, .reservations = reservations, .voices = voices, .notes = notes, .samples = samples, .pending = pending, .batch_ids = batch_ids };
             }
 
             // Stop/join the audio thread before deinit. No clip memory is freed.
             pub fn deinit(self: *@This()) void {
+                self.allocator.free(self.batch_ids);
                 self.allocator.free(self.pending);
+                self.samples.deinit(self.allocator);
                 self.notes.deinit(self.allocator);
                 self.voices.deinit(self.allocator);
                 self.allocator.free(self.reservations);
@@ -163,6 +183,33 @@ pub fn Mixer(comptime queues: Queues) type {
         pub const Control = struct {
             shared: *Family.Shared,
             next_voice: VoiceId = 0,
+            batching: bool = false,
+            batch_remaining: usize = 0,
+
+            // One producer reserves room for the complete transaction before
+            // publishing any note. Only noteOn/sampleOn and endNotes may be
+            // called between beginNotes and endNotes. Always end, even on error.
+            pub fn beginNotes(self: *@This(), count: usize) Error!void {
+                std.debug.assert(!self.batching);
+                if (count == 0 or count >= queues.command_capacity) return error.InvalidConfig;
+                var free: usize = 0;
+                for (self.shared.reservations) |entry| if (entry == null) {
+                    free += 1;
+                };
+                if (count > free) return error.VoiceCapacity;
+                const ring = &self.shared.commands;
+                const used = ring.head.load(.monotonic) -% ring.tail.load(.acquire);
+                if (count + 1 > queues.command_capacity - used) return error.CommandQueueFull;
+                self.batching = true;
+                self.batch_remaining = count;
+            }
+            pub fn endNotes(self: *@This(), at: u64, cancel: bool) Error!void {
+                std.debug.assert(self.batching);
+                // Preflight reserved this slot, including a partial failure.
+                try self.send(.{ .commit_notes = .{ .at = at, .cancel = cancel } });
+                self.batching = false;
+                self.batch_remaining = 0;
+            }
 
             fn send(self: *@This(), command: Command) Error!void {
                 if (!self.shared.commands.push(command)) return error.CommandQueueFull;
@@ -238,6 +285,19 @@ pub fn Mixer(comptime queues: Queues) type {
                 return self.shared.config.sample_rate;
             }
             pub fn noteOn(self: *@This(), instrument: Instrument, frequency_hz: f64, velocity: u7, pan: f32, start_at: u64, release_at: ?u64) Error!VoiceId {
+                return self.admit(instrument, null, frequency_hz, velocity, pan, start_at, release_at);
+            }
+            pub fn sampleOn(self: *@This(), source: Sample, envelope: synth.Envelope, gain: f32, frequency_hz: f64, velocity: u7, pan: f32, start_at: u64, release_at: ?u64) Error!VoiceId {
+                const value = try self.clip(source.clip);
+                if (value.planes.len != 1 and value.planes.len != 2) return error.UnsupportedChannels;
+                if (value.planes.len == 2 and self.shared.config.output_channels > 2) return error.UnsupportedChannels;
+                if (!std.math.isFinite(source.root_frequency) or source.root_frequency <= 0) return error.InvalidSample;
+                if (source.loop) |loop| if (loop.start >= loop.end or loop.end > value.frames) return error.InvalidSample;
+                const step = (frequency_hz / source.root_frequency) * (@as(f64, @floatFromInt(value.sample_rate)) / @as(f64, @floatFromInt(self.sampleRate())));
+                if (!std.math.isFinite(step) or step <= 0) return error.InvalidSample;
+                return self.admit(.{ .envelope = envelope, .gain = gain }, source, frequency_hz, velocity, pan, start_at, release_at);
+            }
+            fn admit(self: *@This(), instrument: Instrument, source: ?Sample, frequency_hz: f64, velocity: u7, pan: f32, start_at: u64, release_at: ?u64) Error!VoiceId {
                 const rate: f64 = @floatFromInt(self.sampleRate());
                 if (!std.math.isFinite(frequency_hz) or frequency_hz <= 0 or frequency_hz >= rate / 2) return error.InvalidFrequency;
                 if (velocity == 0) return error.InvalidVelocity;
@@ -267,7 +327,7 @@ pub fn Mixer(comptime queues: Queues) type {
                     if (entry.* != null) continue;
                     var candidate = self.next_voice;
                     while (self.reserved(candidate)) candidate +%= 1;
-                    try self.send(.{ .note = .{
+                    var note: NoteVoice = .{
                         .id = candidate,
                         .instrument = instrument,
                         .step = frequency_hz / rate,
@@ -277,7 +337,17 @@ pub fn Mixer(comptime queues: Queues) type {
                         .coefficients = synth.Contour.Coefficients.init(e, dt),
                         .pitch_offset = pitch_offset,
                         .pitch_multiplier = pitch_multiplier,
-                    } });
+                    };
+                    if (source) |sample| {
+                        const value = self.shared.clips[sample.clip.slot];
+                        note.step = (frequency_hz / sample.root_frequency) * (@as(f64, @floatFromInt(value.sample_rate)) / rate);
+                        const voice: SampleVoice = .{ .note = note, .source = sample };
+                        try self.send(if (self.batching) .{ .deferred_sample = voice } else .{ .sample = voice });
+                    } else try self.send(if (self.batching) .{ .deferred_note = note } else .{ .note = note });
+                    if (self.batching) {
+                        std.debug.assert(self.batch_remaining > 0);
+                        self.batch_remaining -= 1;
+                    }
                     entry.* = candidate;
                     self.next_voice = candidate +% 1;
                     return candidate;
@@ -336,6 +406,7 @@ pub fn Mixer(comptime queues: Queues) type {
             frame: u64 = 0,
             master_current: f32 = 1,
             master_target: f32 = 1,
+            batch_count: usize = 0,
 
             fn emit(self: *@This(), event: Event) void {
                 // Each reliable event consumes one main-thread reservation,
@@ -366,18 +437,35 @@ pub fn Mixer(comptime queues: Queues) type {
                 self.emit(.{ .finished = self.shared.notes.items(.id)[index] });
                 self.shared.notes.swapRemove(index);
             }
+            fn finishSample(self: *@This(), index: usize) void {
+                self.emit(.{ .finished = self.shared.samples.items(.note)[index].id });
+                self.shared.samples.swapRemove(index);
+            }
             fn timestamp(self: *@This(), at: u64) u64 {
                 if (at >= self.frame) return at;
                 _ = self.shared.late.fetchAdd(1, .release);
                 return self.frame;
             }
             fn releaseNotes(self: *@This(), id: ?VoiceId, at: u64) void {
+                for (self.shared.samples.items(.note)) |*note| {
+                    if (id == null or note.id == id.?) note.release_at = if (note.release_at) |old| @min(old, at) else at;
+                }
                 for (self.shared.notes.items(.id), 0..) |live, i| {
                     if (id == null or live == id.?) {
                         const old = self.shared.notes.items(.release_at)[i];
                         self.shared.notes.items(.release_at)[i] = if (old) |value| @min(value, at) else at;
                     }
                 }
+            }
+
+            fn deferNote(self: *@This(), id: VoiceId, release_at: ?u64) void {
+                std.debug.assert(self.batch_count < self.shared.batch_ids.len);
+                self.shared.batch_ids[self.batch_count] = .{ .id = id, .release_at = release_at };
+                self.batch_count += 1;
+            }
+            fn deferred(self: *const @This(), id: VoiceId) ?usize {
+                for (self.shared.batch_ids[0..self.batch_count], 0..) |pending, i| if (id == pending.id) return i;
+                return null;
             }
 
             fn commands(self: *@This()) void {
@@ -398,9 +486,67 @@ pub fn Mixer(comptime queues: Queues) type {
                             if (voice.release_at) |at| voice.release_at = self.timestamp(at);
                             self.shared.notes.appendAssumeCapacity(voice);
                         },
+                        .sample => |value| {
+                            var voice = value;
+                            voice.note.start_at = self.timestamp(voice.note.start_at);
+                            if (voice.note.release_at) |at| voice.note.release_at = self.timestamp(at);
+                            self.shared.samples.appendAssumeCapacity(voice);
+                        },
+                        .deferred_note => |value| {
+                            var note = value;
+                            note.start_at = std.math.maxInt(u64);
+                            self.shared.notes.appendAssumeCapacity(note);
+                            self.deferNote(note.id, note.release_at);
+                            self.shared.notes.items(.release_at)[self.shared.notes.len - 1] = null;
+                        },
+                        .deferred_sample => |value| {
+                            var voice = value;
+                            voice.note.start_at = std.math.maxInt(u64);
+                            self.shared.samples.appendAssumeCapacity(voice);
+                            self.deferNote(voice.note.id, voice.note.release_at);
+                            self.shared.samples.items(.note)[self.shared.samples.len - 1].release_at = null;
+                        },
+                        .commit_notes => |commit| {
+                            const at = self.timestamp(commit.at);
+                            // No per-sample batching branch: only a commit
+                            // makes these voices eligible to render.
+                            var n: usize = 0;
+                            while (n < self.shared.notes.len) {
+                                const pending = self.deferred(self.shared.notes.items(.id)[n]) orelse {
+                                    n += 1;
+                                    continue;
+                                };
+                                if (commit.cancel) self.finishNote(n) else {
+                                    self.shared.notes.items(.start_at)[n] = at;
+                                    self.shared.notes.items(.release_at)[n] = if (self.shared.batch_ids[pending].release_at) |release_at| self.timestamp(release_at) else null;
+                                    n += 1;
+                                }
+                            }
+                            n = 0;
+                            while (n < self.shared.samples.len) {
+                                const pending = self.deferred(self.shared.samples.items(.note)[n].id) orelse {
+                                    n += 1;
+                                    continue;
+                                };
+                                if (commit.cancel) self.finishSample(n) else {
+                                    self.shared.samples.items(.note)[n].start_at = at;
+                                    self.shared.samples.items(.note)[n].release_at = if (self.shared.batch_ids[pending].release_at) |release_at| self.timestamp(release_at) else null;
+                                    n += 1;
+                                }
+                            }
+                            self.batch_count = 0;
+                        },
                         .note_off => |off| self.releaseNotes(off.id, if (off.at) |at| self.timestamp(at) else self.frame),
                         .stop_all => {
                             while (self.shared.voices.len > 0) self.finish(self.shared.voices.len - 1);
+                            var sample_index: usize = 0;
+                            while (sample_index < self.shared.samples.len) {
+                                const note = &self.shared.samples.items(.note)[sample_index];
+                                if (note.start_at >= self.frame) self.finishSample(sample_index) else {
+                                    note.release_at = self.frame;
+                                    sample_index += 1;
+                                }
+                            }
                             // Pending notes are cancelled; sounding notes release.
                             var i: usize = 0;
                             while (i < self.shared.notes.len) {
@@ -415,6 +561,10 @@ pub fn Mixer(comptime queues: Queues) type {
                             while (i < self.shared.voices.len) {
                                 if (same(self.shared.voices.items(.clip)[i], id)) self.finish(i) else i += 1;
                             }
+                            i = 0;
+                            while (i < self.shared.samples.len) {
+                                if (same(self.shared.samples.items(.source)[i].clip, id)) self.finishSample(i) else i += 1;
+                            }
                             self.emit(.{ .clip_released = id });
                         },
                         .stop => |id| {
@@ -427,6 +577,9 @@ pub fn Mixer(comptime queues: Queues) type {
                             }
                         },
                         .gain => |change| {
+                            for (self.shared.samples.items(.note)) |*note| if (note.id == change.id) {
+                                note.values = change.values;
+                            };
                             for (self.shared.notes.items(.id), 0..) |live, i| {
                                 if (live == change.id) self.shared.notes.items(.values)[i] = change.values;
                             }
@@ -501,6 +654,79 @@ pub fn Mixer(comptime queues: Queues) type {
                 }
             }
 
+            fn mixSamples(self: *@This(), planes: []const []f32, frames: u32) void {
+                var i: usize = 0;
+                while (i < self.shared.samples.len) {
+                    var voice = self.shared.samples.get(i);
+                    const clip_value = self.shared.clips[voice.source.clip.slot];
+                    const ended = if (clip_value.planes.len == 1)
+                        self.mixSampleVoice(false, false, &voice, clip_value, planes, frames)
+                    else if (planes.len == 1)
+                        self.mixSampleVoice(true, true, &voice, clip_value, planes, frames)
+                    else
+                        self.mixSampleVoice(true, false, &voice, clip_value, planes, frames);
+                    self.shared.samples.set(i, voice);
+                    if (ended) self.finishSample(i) else i += 1;
+                }
+            }
+
+            fn mixSampleVoice(self: *@This(), comptime stereo: bool, comptime mono_output: bool, voice: *SampleVoice, clip_value: Clip, planes: []const []f32, frames: u32) bool {
+                const note = &voice.note;
+                var ended = false;
+                for (0..frames) |f| {
+                    const now = self.frame +| f;
+                    if (note.release_at) |at| if (now >= at) {
+                        if (now < note.start_at) {
+                            ended = true;
+                            break;
+                        }
+                        note.contour.release();
+                    };
+                    if (now < note.start_at) continue;
+                    const looping = if (voice.source.loop) |loop| loop.mode == .always or note.contour.stage != .release else false;
+                    if (looping) {
+                        const loop = voice.source.loop.?;
+                        const end: f64 = @floatFromInt(loop.end);
+                        const length: f64 = @floatFromInt(loop.end - loop.start);
+                        if (voice.position >= end) voice.position = @as(f64, @floatFromInt(loop.start)) + @mod(voice.position - end, length);
+                    }
+                    if (voice.position >= @as(f64, @floatFromInt(clip_value.frames))) {
+                        ended = true;
+                        break;
+                    }
+                    const level = note.contour.sample(note.instrument.envelope, note.coefficients);
+                    if (note.contour.stage == .release and level < synth.release_floor) {
+                        ended = true;
+                        break;
+                    }
+                    // Control validates bounds; wrapping and the end test keep
+                    // position inside the clip, including arbitrarily large steps.
+                    const index: u32 = @intFromFloat(voice.position);
+                    var next = @min(index + 1, clip_value.frames - 1);
+                    if (looping and next == voice.source.loop.?.end) next = voice.source.loop.?.start;
+                    const fraction: f32 = @floatCast(voice.position - @as(f64, @floatFromInt(index)));
+                    if (stereo and mono_output) {
+                        const left = clip_value.planes[0];
+                        const right = clip_value.planes[1];
+                        const a = (left[index] + right[index]) * 0.5;
+                        const b = (left[next] + right[next]) * 0.5;
+                        planes[0][f] += (a + (b - a) * fraction) * @as(f32, @floatCast(level)) * note.values[0];
+                    } else {
+                        for (planes, 0..) |plane, c| {
+                            const data = clip_value.planes[if (stereo) c else 0];
+                            const value = (data[index] + (data[next] - data[index]) * fraction) * @as(f32, @floatCast(level));
+                            plane[f] += value * note.values[c];
+                        }
+                    }
+                    voice.position += note.step;
+                    if (!looping and voice.position >= @as(f64, @floatFromInt(clip_value.frames))) {
+                        ended = true;
+                        break;
+                    }
+                }
+                return ended;
+            }
+
             fn mix(self: *@This(), planes: []const []f32, frames: u32) void {
                 var v: usize = 0;
                 while (v < self.shared.voices.len) {
@@ -535,6 +761,7 @@ pub fn Mixer(comptime queues: Queues) type {
                     if (ended) self.finish(v) else v += 1;
                 }
                 self.mixNotes(planes, frames);
+                self.mixSamples(planes, frames);
                 for (0..frames) |f| {
                     const t = @as(f32, @floatFromInt(f + 1)) / @as(f32, @floatFromInt(frames));
                     const gain = if (f + 1 == frames) self.master_target else self.master_current + (self.master_target - self.master_current) * t;
