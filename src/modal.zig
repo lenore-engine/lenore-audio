@@ -6,9 +6,17 @@ pub const Error = error{ InvalidSampleRate, InvalidIndex, InvalidFrequency, Inva
 // One check per ~1.3 ms at 48 kHz bounds extra work on silent modes to
 // less than one interval. Absolute positions preserve block splitting.
 const retirement_interval = 64;
-// DECIDE: suggestVectorLength changes summation order and exact render bits
-// between AVX2 and AVX-512. Fixing lanes at 8 permits reproducible offline
-// renders across x86_64 hosts at no measured cost on Zen 4.
+// DECIDE: lanes from suggestVectorLength, or fixed at 8.
+// suggestVectorLength reads the target CPU: 16 f32 lanes on AVX-512 targets
+// that do not prefer narrower vectors, 8 on AVX2.
+// The lane count sets the summation order, so exact render bits differ
+// between such builds. Fixed lanes would make offline renders bit-identical
+// across x86_64 hosts.
+// Three ReleaseFast runs at 128 modes on a Ryzen 7 8845HS (Zen 4) gave
+// 17-28 ns per sample at 16 lanes and 21-29 ns at 8 (AVX2 target build).
+// The ranges overlap, which is too little to call the cost zero.
+// Closes with ReleaseFast render time of the bank at both lane counts on
+// the Zen 4 host, over more runs and several mode counts.
 const lanes = std.simd.suggestVectorLength(f32) orelse 1;
 const Vector = @Vector(lanes, f32);
 const absent = std.math.maxInt(usize);
